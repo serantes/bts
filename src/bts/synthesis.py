@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import math
 import os
 import re
@@ -45,6 +46,16 @@ if TYPE_CHECKING:
 
 class SynthesisCancelled(Exception):
     """Raised when a daemon request is stopped between audio chunks."""
+
+
+@functools.lru_cache(maxsize=32)
+def _marker_regex(markers: tuple[str, ...]) -> re.Pattern | None:
+    """Return the compiled regular expression that finds pause markers."""
+    if not markers:
+        return None
+    return re.compile("|".join(
+        re.escape(marker) for marker in sorted(markers, key=len, reverse=True)
+    ))
 
 
 def _checkpoint(checkpoint: Callable[[], None] | None) -> None:
@@ -137,9 +148,7 @@ def generate_speech(
 
     text = remove_ignored_strings(text)
     markers = current_settings().pause_markers
-    marker_re = re.compile("|".join(
-        re.escape(marker) for marker in sorted(markers, key=len, reverse=True)
-    )) if markers else None
+    marker_re = _marker_regex(tuple(markers))
     matches = list(marker_re.finditer(text)) if marker_re else []
     position = 0
     index = 0

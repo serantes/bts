@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import threading
 from dataclasses import dataclass
 from typing import Callable
 
@@ -227,6 +228,7 @@ def stream_sections(
     lexicon: PronunciationDictionary,
     checkpoint: Callable[[], None] | None = None,
     max_pause_seconds: float = DEFAULT_MAX_PAUSE_SECONDS,
+    cancel_event: threading.Event | None = None,
 ) -> int:
     """Read sections aloud, one after another.
 
@@ -239,6 +241,7 @@ def stream_sections(
         speed: Speech speed multiplier for the body text.
         device: ``"cpu"`` or ``"cuda"``.
         lexicon: Pronunciation dictionary applied to the text.
+        cancel_event: When set, playback stops immediately.
 
     Returns:
         The number of sections that failed.
@@ -269,6 +272,7 @@ def stream_sections(
                     title=title,
                     checkpoint=checkpoint,
                     max_pause_seconds=max_pause_seconds,
+                    cancel_event=cancel_event,
                 )
         except (PlayerNotFoundError, GpuMemoryError):
             raise
@@ -391,6 +395,7 @@ def process_epub_book(
     lexicon: PronunciationDictionary | None = None,
     checkpoint: Callable[[], None] | None = None,
     max_pause_seconds: float = DEFAULT_MAX_PAUSE_SECONDS,
+    cancel_event: threading.Event | None = None,
 ) -> int:
     """List, read aloud or export the sections of an EPUB book.
 
@@ -409,6 +414,9 @@ def process_epub_book(
         mp3_quality: MP3 variable-bitrate quality, 0 (best) to 9 (smallest).
         lexicon: Pronunciation dictionary applied to the spoken text, or
             None to leave the text unchanged.
+        checkpoint: Called between audio chunks; it may block (pause) or
+            raise to stop.
+        cancel_event: When set, streaming playback stops immediately.
 
     Returns:
         The number of sections that failed (0 means complete success).
@@ -439,7 +447,7 @@ def process_epub_book(
         )
         failed = stream_sections(
             selected, total, lang_code, voice, display, speed, device,
-            lexicon, checkpoint, max_pause_seconds,
+            lexicon, checkpoint, max_pause_seconds, cancel_event,
         )
         print("\n[EPUB] Streaming complete.")
         return failed

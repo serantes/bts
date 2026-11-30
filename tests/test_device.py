@@ -167,3 +167,40 @@ def test_get_g2p_pipeline_wraps_errors(monkeypatch):
     with pytest.raises(errors.TTSError, match="phonemizer"):
         device.get_g2p_pipeline("e")
     device.get_g2p_pipeline.cache_clear()
+
+
+def test_pipelines_of_different_languages_share_the_model(monkeypatch):
+    created = []
+
+    class Pipeline:
+        def __init__(self, **kwargs):
+            created.append(kwargs)
+            self.model = kwargs.get("model") or object()
+
+    monkeypatch.setattr(device, "get_kpipeline_class", lambda: Pipeline)
+    device.get_pipeline.cache_clear()
+    try:
+        spanish = device.get_pipeline("e", "cpu")
+        english = device.get_pipeline("a", "cpu")
+        assert "model" not in created[0]
+        assert created[1]["model"] is spanish.model
+        assert english.model is spanish.model
+    finally:
+        device.get_pipeline.cache_clear()
+
+
+def test_auto_keeps_the_gpu_once_the_model_is_loaded(monkeypatch):
+    class Pipeline:
+        def __init__(self, **kwargs):
+            self.model = object()
+
+    patch_torch(monkeypatch, free_mib=100)
+    monkeypatch.setattr(device, "get_kpipeline_class", lambda: Pipeline)
+    device.get_pipeline.cache_clear()
+    try:
+        assert device.resolve_device("auto") == "cpu"
+        device.get_pipeline("e", "cuda")
+        # The model itself uses the memory the check would now miss.
+        assert device.resolve_device("auto") == "cuda"
+    finally:
+        device.get_pipeline.cache_clear()

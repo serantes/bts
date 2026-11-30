@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import sys
+import threading
 import warnings
 from typing import TYPE_CHECKING
 
@@ -135,6 +136,10 @@ def resolve_device(requested: str) -> str:
     """
     if requested == "cpu":
         return "cpu"
+    if _model_loaded("cuda"):
+        # The model already lives on the GPU: its own memory would make the
+        # free-memory check fail and load a second copy on the CPU.
+        return "cuda"
     if not get_torch().cuda.is_available():
         if requested == "cuda":
             raise TTSError(
@@ -173,20 +178,50 @@ def get_pipeline(internal_lang_code: str, device: str) -> KPipeline:
     )
 
 
+# Kokoro model weights shared by the pipelines of every language, keyed by
+# ``(device, repo_id)``. Each ``KPipeline`` would otherwise load its own copy
+# of the model (hundreds of MiB and seconds of start-up per language).
+_MODELS: dict[tuple[str, str], object] = {}
+_MODELS_LOCK = threading.Lock()
+
+
+def _model_loaded(device: str) -> bool:
+    """Return True if the model of the current repository is on *device*."""
+    with _MODELS_LOCK:
+        return (device, current_settings().repo_id) in _MODELS
+
+
 @functools.lru_cache(maxsize=None)
 def _get_pipeline(
     internal_lang_code: str, device: str, repo_id: str
 ) -> KPipeline:
+    with _MODELS_LOCK:
+        shared_model = _MODELS.get((device, repo_id))
+    kwargs = {
+        "lang_code": internal_lang_code,
+        "repo_id": repo_id,
+        "device": device,
+    }
+    if shared_model is not None:
+        kwargs["model"] = shared_model
     try:
-        return get_kpipeline_class()(
-            lang_code=internal_lang_code,
-            repo_id=repo_id,
-            device=device,
-        )
+        pipeline = get_kpipeline_class()(**kwargs)
     except Exception as exc:
         if is_cuda_oom(exc):
             raise GpuMemoryError(gpu_oom_message()) from exc
         raise
+    model = getattr(pipeline, "model", None)
+    if shared_model is None and model is not None:
+        with _MODELS_LOCK:
+            _MODELS.setdefault((device, repo_id), model)
+    return pipeline
+
+
+def _clear_pipelines() -> None:
+    """Forget every cached pipeline and the shared model weights."""
+    _get_pipeline.cache_clear()
+    with _MODELS_LOCK:
+        _MODELS.clear()
 
 
 def get_g2p_pipeline(internal_lang_code: str) -> KPipeline:
@@ -213,5 +248,5 @@ def _get_g2p_pipeline(internal_lang_code: str, repo_id: str) -> KPipeline:
         ) from exc
 
 
-get_pipeline.cache_clear = _get_pipeline.cache_clear
+get_pipeline.cache_clear = _clear_pipelines
 get_g2p_pipeline.cache_clear = _get_g2p_pipeline.cache_clear

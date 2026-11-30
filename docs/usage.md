@@ -73,9 +73,10 @@ Extras disponibles:
 
 | Extra | Contenido |
 |---|---|
-| `all` | Japonés + chino (misaki) |
+| `all` | Japonés + chino (misaki) + icono de bandeja (PySide6) |
 | `ja` | Solo japonés |
 | `zh` | Solo chino mandarín |
+| `tray` | Icono del daemon en la bandeja del sistema (PySide6) |
 | `dev` | pytest, ruff |
 
 Tras la instalación, los comandos `bts` y `bts-tts` estarán disponibles en el
@@ -148,12 +149,60 @@ bts daemon delete 3    # Borra la tarea pendiente indicada por su posición
 bts daemon up 4        # Adelanta una posición la tarea pendiente
 bts daemon down 2      # Retrasa una posición la tarea pendiente
 bts daemon move 4 2    # Mueve la tarea 4 a la posición 2
+bts daemon tray        # Muestra el icono de bandeja del daemon en marcha
 bts daemon shutdown    # Apaga el daemon
 ```
 
 La tarea activa aparece como posición `1` y no se puede borrar ni mover. Si
 hay una tarea activa, `move ... 1` coloca la tarea justo detrás de ella. Los
 números demasiado grandes en `move` equivalen a la última posición.
+
+Las rutas relativas (EPUB, salida, diccionario, voz `.pt`) se interpretan
+respecto al directorio desde el que se ejecuta `bts`, igual que sin daemon.
+Si se interrumpe con Ctrl+C un `bts` que está reproduciendo audio a través
+del daemon, la reproducción se detiene; las exportaciones a fichero continúan
+en segundo plano (se pueden gestionar con `list`, `stop` o `delete`).
+
+### Apagado automático
+
+El daemon se apaga solo tras `--timeout` minutos sin trabajo (5 por defecto;
+`0` lo desactiva):
+
+```bash
+bts daemon start --timeout 60   # se apaga tras una hora sin trabajo
+bts daemon start --timeout 0    # no se apaga nunca solo
+```
+
+Solo cuenta el tiempo sin trabajo: un trabajo largo nunca se interrumpe por
+él, y la cuenta empieza cuando la cola se vacía. Las consultas (`status`,
+`list`) no cuentan como actividad. Mientras el icono de la bandeja está
+visible, el tiempo se ignora y el daemon solo se detiene con `shutdown` (o
+«Apagar daemon» en el icono); al ocultar o cerrar el icono, empieza a contar.
+Cuando BTS inicia el daemon automáticamente, usa el valor por defecto.
+
+### Icono en la bandeja del sistema
+
+Con el extra `tray` (`pip install -e ".[tray]"`), el daemon puede mostrar un
+icono en la bandeja del sistema desde el que se ejecutan todos sus comandos:
+
+```bash
+bts daemon start --tray      # inicia el daemon con icono (o lo muestra si ya está iniciado)
+bts daemon start --no-tray   # sin icono, aunque btsrc diga tray: true
+bts daemon tray              # muestra el icono de un daemon ya iniciado
+```
+
+Con `tray: true` en `btsrc`, el icono aparece también cuando BTS inicia el
+daemon automáticamente. El icono indica el estado (inactivo, procesando,
+pausado) y su menú ofrece pausar, reanudar, detener la tarea actual, pasar a
+la siguiente, la cola de tareas (subir, bajar, mover al principio o a una
+posición, borrar), el estado, el log y el apagado del daemon. Un clic
+izquierdo pausa o reanuda y un clic central salta a la siguiente tarea.
+
+El icono es un proceso aparte: se cierra solo cuando el daemon se apaga, y
+«Ocultar icono» lo cierra sin detener el daemon, que a partir de ese momento
+empieza a contar el tiempo de inactividad. Necesita una sesión gráfica
+(`DISPLAY` o `WAYLAND_DISPLAY`); si no la hay, o falta PySide6, el daemon
+funciona igual y lo indica en su log.
 
 ---
 
@@ -196,6 +245,7 @@ max_pause: 0.5
 min_section_chars: 10
 mp3_quality: 4
 no_daemon: false
+tray: false
 pause_markers: {"—": 0.5, "!": 0.5, "?": 0.5}
 phoneme_chunk_chars: 300
 repo_id: hexgrad/Kokoro-82M
@@ -212,6 +262,8 @@ sobre ambos. `default_format` acepta `mp3` o `flac`; una extensión de salida
 reconocida o `--format` tienen prioridad. `pause_markers` sustituye el mapa
 completo de marcadores y admite `{}` para desactivarlos; su duración sigue
 limitada por `max_pause`. `ignored_strings` sustituye la lista completa.
+`tray` decide si el daemon muestra el icono de bandeja cuando se inicia sin
+`--tray`/`--no-tray` (ver «Icono en la bandeja del sistema»).
 `repo_id` debe identificar un modelo compatible con Kokoro y su frecuencia
 nativa de 24 kHz. El daemon recibe los ajustes de cada solicitud; reinícialo
 tras actualizar BTS para que use esta versión del protocolo.

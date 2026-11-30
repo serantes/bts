@@ -30,7 +30,9 @@ dependencies = [
 # Japanese also needs: python -m unidic download
 ja = ["misaki[ja]"]
 zh = ["misaki[zh]"]
-all = ["misaki[ja]", "misaki[zh]"]
+# System tray icon for the daemon (bts daemon start --tray).
+tray = ["PySide6-Essentials>=6.5"]
+all = ["misaki[ja]", "misaki[zh]", "PySide6-Essentials>=6.5"]
 dev = ["pytest>=8", "ruff"]
 
 [project.scripts]

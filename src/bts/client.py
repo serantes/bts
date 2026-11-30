@@ -54,18 +54,23 @@ def _iter_responses(sock: socket.socket):
             pass
 
 
-def _connect() -> socket.socket | None:
-    """Return a connected socket to the daemon, or ``None`` if unavailable."""
+def _connect(timeout: float | None = None) -> socket.socket | None:
+    """Return a connected socket to the daemon, or ``None`` if unavailable.
+
+    Args:
+        timeout: Time limit for every later read, or None to wait forever
+            (synthesis can take many minutes).
+    """
     if not SOCKET_PATH.exists():
         return None
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(CONNECT_TIMEOUT)
         sock.connect(str(SOCKET_PATH))
-        # Once connected, disable timeout: synthesis can take many minutes.
-        sock.settimeout(None)
+        sock.settimeout(timeout)
         return sock
-    except (OSError, socket.timeout):
+    except OSError:
+        sock.close()
         return None
 
 
@@ -94,20 +99,33 @@ def try_daemon_request(request: dict) -> int | None:
     if sock is None:
         return None
 
+    answered = False
     try:
         _send(sock, request)
         exit_code = 1
         for msg in _iter_responses(sock):
+            answered = True
             status = msg.get("status", "")
             message = msg.get("message", "")
             if status == "progress" and message:
-                print(message, flush=True)
+                stream = (
+                    sys.stderr if msg.get("stream") == "stderr" else sys.stdout
+                )
+                print(message, file=stream, flush=True)
             elif status == "error" and message:
                 print(f"Error: {message}", file=sys.stderr, flush=True)
             if "exit_code" in msg:
                 exit_code = int(msg["exit_code"])
         return exit_code
     except OSError:
+        # Once the daemon has accepted the request, falling back to
+        # standalone mode would run it a second time.
+        if answered:
+            print(
+                "Error: lost the connection to the BTS daemon.",
+                file=sys.stderr,
+            )
+            return 1
         return None
     finally:
         try:
@@ -130,21 +148,27 @@ def stop_daemon() -> bool:
     return try_daemon_request({"action": "shutdown"}) is not None
 
 
-def control_daemon(
-    action: str, **parameters: int
-) -> tuple[str, bool] | None:
-    """Send a control action and return its message and success state."""
-    sock = _connect()
+def daemon_query(
+    action: str, timeout: float | None = None, **parameters
+) -> dict | None:
+    """Send a control action and return the daemon's final response.
+
+    Args:
+        action: Daemon action, such as ``"status"`` or ``"pause"``.
+        timeout: Maximum time to wait for the answer, or None for no limit.
+        **parameters: Extra request fields (``number``, ``from``, ...).
+
+    Returns:
+        The final JSON response, or ``None`` if the daemon is unavailable.
+    """
+    sock = _connect(timeout)
     if sock is None:
         return None
     try:
         _send(sock, {"action": action, **parameters})
         for msg in _iter_responses(sock):
             if msg.get("done"):
-                return (
-                    str(msg.get("message", "")),
-                    msg.get("status") != "error",
-                )
+                return msg
     except OSError:
         return None
     finally:
@@ -153,23 +177,52 @@ def control_daemon(
         except OSError:
             pass
     return None
+
+
+def control_daemon(
+    action: str, **parameters: int
+) -> tuple[str, bool] | None:
+    """Send a control action and return its message and success state."""
+    msg = daemon_query(action, **parameters)
+    if msg is None:
+        return None
+    return str(msg.get("message", "")), msg.get("status") != "error"
 
 
 def get_daemon_status() -> str | None:
     """Return the daemon's status string, or ``None`` if not running."""
-    sock = _connect()
+    msg = daemon_query("status")
+    if msg is None:
+        return None
+    return msg.get("message") or None
+
+
+def attach_tray(timeout: float = 3.0) -> socket.socket | None:
+    """Register a shown tray icon with the daemon.
+
+    While the returned connection stays open, the daemon does not shut
+    itself down for inactivity. Close it when the icon is hidden; the
+    inactivity countdown starts then.
+
+    Returns:
+        The open connection, or ``None`` if the daemon is unavailable.
+    """
+    sock = _connect(timeout)
     if sock is None:
         return None
     try:
-        _send(sock, {"action": "status"})
-        for msg in _iter_responses(sock):
-            if msg.get("message"):
-                return msg["message"]
-    except OSError:
-        pass
-    finally:
-        try:
-            sock.close()
-        except OSError:
-            pass
-    return None
+        _send(sock, {"action": "tray_attach"})
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise OSError("connection closed")
+            data += chunk
+        response = json.loads(data.decode("utf-8"))
+        if response.get("status") != "ok":
+            raise OSError(response.get("message", "tray_attach failed"))
+    except (OSError, ValueError):
+        sock.close()
+        return None
+    sock.settimeout(None)
+    return sock

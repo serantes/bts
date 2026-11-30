@@ -15,6 +15,9 @@
 - **Spelling analysis** (`--analyze --ipa`): automatically build a dictionary with IPA phonemes for every unknown word, using any supported language for the phoneme lookup.
 - **Resumable exports**: already-exported sections are skipped automatically.
 - Lazy model loading — `--help`, `--list-voices` and `--section-list` respond instantly.
+- **Background daemon** that keeps the model loaded, with a task queue and an
+  optional **system tray icon** (`bts daemon start --tray`, needs the `tray`
+  extra) that runs every daemon command.
 
 ## Install
 
@@ -85,7 +88,7 @@ See **[docs/usage.md](docs/usage.md)** for the complete manual (Spanish), includ
 
 ```bash
 pip install -e ".[dev]"
-pytest                   # 180 tests, no GPU or network required
+pytest                   # no GPU or network required
 ruff check src tests
 ```
 
@@ -100,7 +103,10 @@ ruff check src tests
 | `src/bts/analysis.py` | Spelling analysis and IPA dictionary generation |
 | `src/bts/audio.py` | ffplay/ffmpeg backends and audio writers |
 | `src/bts/languages.py` | Language and voice metadata |
-| `tests/` | Unit tests (180, all mocked) |
+| `src/bts/daemon.py` | Background daemon and task queue |
+| `src/bts/client.py` | Daemon client used by the CLI and the tray icon |
+| `src/bts/tray.py` | System tray icon (PySide6) |
+| `tests/` | Unit tests (all mocked) |
 | `docs/` | Documentation |
 | `scripts/` | Helper shell scripts |
 

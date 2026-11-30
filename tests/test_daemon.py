@@ -3,6 +3,7 @@
 import json
 import socket
 import threading
+import time
 from contextlib import nullcontext
 
 import pytest
@@ -425,3 +426,259 @@ def test_main_help_lists_daemon_commands(capsys):
     help_text = capsys.readouterr().out
     assert "Daemon commands:" in help_text
     assert "bts daemon next" in help_text
+
+
+# ---------------------------------------------------------------------------
+# Inactivity, paths, output routing, disconnection, locking
+# ---------------------------------------------------------------------------
+
+
+def test_inactivity_timeout_never_interrupts_a_running_task():
+    daemon = BTSDaemon(inactivity_timeout=1)
+    daemon._running = True
+    daemon._active_request = {"action": "epub", "epub_path": "book.epub"}
+    daemon._last_activity -= 3600
+    daemon._check_inactivity()
+    assert daemon._running
+
+    daemon._active_request = None
+    daemon._check_inactivity()  # The countdown restarted when it was busy.
+    assert daemon._running
+
+    daemon._last_activity -= 3600
+    daemon._check_inactivity()
+    assert not daemon._running
+
+
+def test_inactivity_timeout_zero_disables_shutdown():
+    daemon = BTSDaemon(inactivity_timeout=0)
+    daemon._running = True
+    daemon._last_activity -= 10**6
+    daemon._check_inactivity()
+    assert daemon._running
+
+
+def test_relative_paths_resolve_against_client_directory(tmp_path):
+    request = {"cwd": str(tmp_path), "voice": "voices/mine.pt"}
+    assert BTSDaemon._path(request, "book.epub") == str(tmp_path / "book.epub")
+    assert BTSDaemon._path(request, "/abs/book.epub") == "/abs/book.epub"
+    assert BTSDaemon._path({}, "book.epub") == "book.epub"
+    assert BTSDaemon()._voice(request) == str(tmp_path / "voices/mine.pt")
+    assert BTSDaemon()._voice({"voice": "ef_dora"}) == "ef_dora"
+
+
+def test_epub_default_output_is_created_in_client_directory(
+    tmp_path, monkeypatch
+):
+    import bts.device
+    import bts.epub
+
+    captured = {}
+    monkeypatch.setattr(bts.device, "resolve_device", lambda requested: "cpu")
+    monkeypatch.setattr(
+        bts.epub, "process_epub_book",
+        lambda **kwargs: captured.update(kwargs) or 0,
+    )
+    server, client = socket.socketpair()
+    try:
+        BTSDaemon()._handle_epub(
+            {
+                "epub_path": "books/novel.epub",
+                "output": "",
+                "cwd": str(tmp_path),
+                "dictionary_disabled": True,
+            },
+            server,
+        )
+        response = json.loads(client.recv(4096))
+    finally:
+        server.close()
+        client.close()
+    assert response["exit_code"] == 0
+    assert captured["epub_path"] == str(tmp_path / "books/novel.epub")
+    assert captured["output_arg"] == str(tmp_path / "novel")
+
+
+def read_messages(client):
+    client.settimeout(1)
+    data = b""
+    with pytest.raises(socket.timeout):
+        while True:
+            chunk = client.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+    return [json.loads(line) for line in data.decode().splitlines() if line]
+
+
+def test_capture_redirects_only_the_calling_thread():
+    import sys
+
+    daemon = BTSDaemon()
+    server, client = socket.socketpair()
+    try:
+        with daemon._capture_stdout(server):
+            print("from worker")
+            print("warning", file=sys.stderr)
+            other = threading.Thread(target=print, args=("from other",))
+            other.start()
+            other.join()
+        messages = read_messages(client)
+    finally:
+        server.close()
+        client.close()
+    assert [m["message"] for m in messages] == ["from worker", "warning"]
+    assert "stream" not in messages[0]
+    assert messages[1]["stream"] == "stderr"
+
+
+def test_playback_is_cancelled_when_its_client_disconnects():
+    from bts.synthesis import SynthesisCancelled
+
+    daemon = BTSDaemon()
+    server, client = socket.socketpair()
+    daemon._active_request = {"action": "play", "text": "hola"}
+    daemon._active_conn = server
+    try:
+        daemon._checkpoint()  # The client is still there.
+        client.close()
+        with pytest.raises(SynthesisCancelled):
+            daemon._checkpoint()
+        assert daemon._cancel_current.is_set()
+    finally:
+        server.close()
+
+
+def test_exports_continue_when_their_client_disconnects():
+    daemon = BTSDaemon()
+    server, client = socket.socketpair()
+    daemon._active_request = {"action": "save", "text": "hola"}
+    daemon._active_conn = server
+    client.close()
+    try:
+        daemon._checkpoint()
+        assert not daemon._cancel_current.is_set()
+    finally:
+        server.close()
+
+
+def test_status_and_list_include_structured_data():
+    daemon = BTSDaemon()
+    daemon._active_action = "play"
+    daemon._active_request = {"action": "play", "text": "speaking"}
+    daemon._paused = True
+    pairs = enqueue(daemon, {"action": "play", "text": "next"})
+    try:
+        status = run_command(daemon, {"action": "status"})
+        assert status["state"] == "paused"
+        assert status["active"] == "play: speaking"
+        assert status["queued"] == 1
+        tasks = run_command(daemon, {"action": "list"})["tasks"]
+        assert tasks == [
+            {"position": 1, "state": "running",
+             "description": "play: speaking"},
+            {"position": 2, "state": "pending", "description": "play: next"},
+        ]
+    finally:
+        for server, client in pairs:
+            server.close()
+            client.close()
+
+
+def test_second_daemon_cannot_take_the_lock(tmp_path, monkeypatch):
+    from bts import daemon as daemon_module
+
+    monkeypatch.setattr(daemon_module, "LOCK_PATH", tmp_path / "daemon.lock")
+    first = BTSDaemon()
+    first._acquire_lock()
+    try:
+        with pytest.raises(daemon_module.DaemonAlreadyRunning):
+            BTSDaemon()._acquire_lock()
+    finally:
+        first._release_lock()
+    second = BTSDaemon()
+    second._acquire_lock()
+    second._release_lock()
+
+
+def test_non_object_request_gets_an_error():
+    daemon = BTSDaemon()
+    server, client = socket.socketpair()
+    try:
+        client.sendall(b"[1, 2]\n")
+        daemon._handle_connection(server)
+        response = json.loads(client.makefile("r").readline())
+    finally:
+        client.close()
+    assert response["status"] == "error"
+
+
+def test_shown_tray_icon_suspends_the_inactivity_timeout(
+    tmp_path, monkeypatch
+):
+    import bts.client
+
+    path = tmp_path / "daemon.sock"
+    monkeypatch.setattr(bts.client, "SOCKET_PATH", path)
+    daemon = BTSDaemon(inactivity_timeout=60)
+    daemon._running = True
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(path))
+    server.listen()
+    handlers = []
+
+    def accept():
+        conn, _ = server.accept()
+        daemon._handle_connection(conn)
+
+    acceptor = threading.Thread(target=accept, daemon=True)
+    acceptor.start()
+    handlers.append(acceptor)
+    try:
+        keepalive = bts.client.attach_tray()
+        assert keepalive is not None
+        assert len(daemon._tray_conns) == 1
+
+        daemon._last_activity -= 3600
+        daemon._check_inactivity()
+        assert daemon._running  # The icon keeps the daemon alive.
+
+        keepalive.close()  # The icon is hidden: the countdown starts.
+        acceptor.join(timeout=3)
+        assert not daemon._tray_conns
+        daemon._check_inactivity()
+        assert daemon._running
+
+        daemon._last_activity -= 61
+        daemon._check_inactivity()
+        assert not daemon._running
+    finally:
+        server.close()
+
+
+def test_status_reports_attached_tray_icons():
+    daemon = BTSDaemon()
+    server, client = socket.socketpair()
+    daemon._tray_conns.add(server)
+    try:
+        assert run_command(daemon, {"action": "status"})["tray_icons"] == 1
+    finally:
+        server.close()
+        client.close()
+
+
+def test_default_inactivity_timeout_is_five_minutes():
+    from bts import daemon as daemon_module
+
+    assert daemon_module.DEFAULT_INACTIVITY_TIMEOUT == 5 * 60
+    assert cli.DEFAULT_INACTIVITY_MINUTES == 5
+
+
+def test_status_queries_do_not_postpone_the_shutdown():
+    daemon = BTSDaemon(inactivity_timeout=60)
+    daemon._last_activity -= 3600
+    for action in ("ping", "status", "list"):
+        run_command(daemon, {"action": action})
+    assert time.monotonic() - daemon._last_activity > 60
+    run_command(daemon, {"action": "pause"})
+    assert time.monotonic() - daemon._last_activity < 60

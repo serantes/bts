@@ -74,6 +74,7 @@ from bts.constants import (
     DICTIONARY_SEPARATOR,
     EXIT_GPU_BUSY,
 )
+from bts.daemon import DEFAULT_INACTIVITY_TIMEOUT
 from bts.device import resolve_device
 from bts.dictionary import PronunciationDictionary, load_dictionary
 from bts.epub import process_epub_book
@@ -153,6 +154,9 @@ _CONFIG_OPTIONS = (
     "lang", "max_pause", "mp3_quality", "no_daemon", "speed", "voice",
 )
 
+# Configuration keys that only affect the daemon, not a command line option.
+_DAEMON_CONFIG_OPTIONS = ("tray",)
+
 
 def _config_path() -> Path:
     config_home = os.environ.get("XDG_CONFIG_HOME")
@@ -188,6 +192,13 @@ def _load_config(
                 result[key] = validate_setting(key, value)
             except TTSError as exc:
                 raise TTSError(f"Configuration '{path}': {exc}") from exc
+            continue
+        if isinstance(key, str) and key in _DAEMON_CONFIG_OPTIONS:
+            if not isinstance(value, bool):
+                raise TTSError(
+                    f"Invalid value for '{key}' in '{path}': {value!r}."
+                )
+            result[key] = value
             continue
         if not isinstance(key, str) or key not in actions:
             raise TTSError(
@@ -262,6 +273,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  bts daemon up|down <number>  Move a pending task in the queue\n"
             "  bts daemon move <from> <to>  Move a pending task to a"
             " position\n"
+            "  bts daemon tray              Show the system tray icon\n"
             "  bts daemon shutdown          Shut down the daemon\n"
             "Run 'bts daemon help' for daemon command details.\n"
         ),
@@ -274,6 +286,7 @@ def build_parser() -> argparse.ArgumentParser:
         dictionary_explicit=False,
         display_explicit=False,
         dictionary_ignore_case_explicit=False,
+        daemon_tray=False,
     )
     parser.add_argument(
         "--version",
@@ -536,6 +549,9 @@ def build_parser() -> argparse.ArgumentParser:
 # Daemon management
 # ---------------------------------------------------------------------------
 
+DEFAULT_INACTIVITY_MINUTES = DEFAULT_INACTIVITY_TIMEOUT // 60
+
+
 def _add_daemon_arguments(parser: argparse.ArgumentParser) -> None:
     """Add daemon actions to a parser."""
     sub = parser.add_subparsers(dest="action")
@@ -551,11 +567,21 @@ def _add_daemon_arguments(parser: argparse.ArgumentParser) -> None:
     start_p.add_argument(
         "--timeout",
         type=int,
-        default=30,
+        default=DEFAULT_INACTIVITY_MINUTES,
         metavar="MINUTES",
         help=(
-            "Inactivity timeout in minutes (0 = never shutdown). "
-            "Default: 30."
+            "Shut down after this many minutes without work (0 = never). "
+            "Ignored while the tray icon is shown: the countdown starts "
+            f"when it is hidden. Default: {DEFAULT_INACTIVITY_MINUTES}."
+        ),
+    )
+    start_p.add_argument(
+        "--tray",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Show a system tray icon to control the daemon (needs PySide6). "
+            "Default: the 'tray' key of the configuration file, or no."
         ),
     )
 
@@ -579,6 +605,9 @@ def _add_daemon_arguments(parser: argparse.ArgumentParser) -> None:
     move_p.add_argument("to_number", type=int, metavar="to")
     sub.add_parser("play", help="Resume a paused conversion.")
     sub.add_parser("resume", help="Resume a paused conversion.")
+    sub.add_parser(
+        "tray", help="Show the system tray icon of the running daemon."
+    )
     sub.add_parser("help", help="Show daemon command help.")
 
 
@@ -630,7 +659,12 @@ def _handle_daemon_command(argv: list[str]) -> int:
         return 0
 
     if parsed.action == "start":
-        return _daemon_start(parsed.fg, parsed.timeout * 60)
+        tray = parsed.tray
+        if tray is None:
+            tray = _daemon_config().get("tray", False)
+        return _daemon_start(parsed.fg, parsed.timeout * 60, tray)
+    if parsed.action == "tray":
+        return _daemon_tray()
     if parsed.action == "stop":
         return _daemon_stop()
     if parsed.action == "next":
@@ -654,37 +688,58 @@ def _handle_daemon_command(argv: list[str]) -> int:
     return 1
 
 
-def _daemon_start(foreground: bool, timeout_seconds: int) -> int:
+def _daemon_config() -> dict:
+    """Return the user configuration, or an empty one if it is invalid."""
+    try:
+        return _load_config(_config_path(), build_parser(), optional=True)
+    except TTSError as exc:
+        print(f"Warning: {exc}", file=sys.stderr)
+        return {}
+
+
+def _daemon_start(
+    foreground: bool, timeout_seconds: int, tray: bool = False
+) -> int:
     """Start the BTS daemon."""
     from bts.client import ping_daemon
-    from bts.daemon import LOG_PATH, run_daemon
+    from bts.daemon import LOG_PATH, DaemonAlreadyRunning, run_daemon
 
     if ping_daemon():
         print("[INFO] BTS daemon is already running.")
-        return 0
+        # Honour --tray for a daemon started without it; the tray process
+        # exits by itself if an icon is already shown.
+        return _daemon_tray() if tray else 0
 
     if foreground:
         print(
             "[INFO] Starting BTS daemon in foreground "
             "(press Ctrl+C to stop)…"
         )
-        run_daemon(inactivity_timeout=timeout_seconds)
+        try:
+            run_daemon(inactivity_timeout=timeout_seconds, tray=tray)
+        except DaemonAlreadyRunning as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 1
         return 0
 
     # Background mode: redirect output to a log file.
     import subprocess
     import time
 
-    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        sys.executable,
+        "-m",
+        "bts.daemon",
+        f"--timeout={max(timeout_seconds, 0) // 60}",
+    ]
+    if tray:
+        command.append("--tray")
+    LOG_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     log_fh = LOG_PATH.open("w", encoding="utf-8")
     try:
         proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "bts.daemon",
-                f"--timeout={timeout_seconds // 60}",
-            ],
+            command,
+            stdin=subprocess.DEVNULL,
             stdout=log_fh,
             stderr=log_fh,
             start_new_session=True,
@@ -692,8 +747,9 @@ def _daemon_start(foreground: bool, timeout_seconds: int) -> int:
     finally:
         log_fh.close()  # Parent does not need the file; child keeps it open.
 
-    # Wait up to 3 s for the daemon to become responsive.
-    for _ in range(30):
+    # Importing the daemon takes a moment; the model loads on first use.
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
         time.sleep(0.1)
         if ping_daemon():
             print(
@@ -701,22 +757,63 @@ def _daemon_start(foreground: bool, timeout_seconds: int) -> int:
                 f"Logs: {LOG_PATH}"
             )
             return 0
+        if proc.poll() is not None:
+            # Another daemon may have won a simultaneous start.
+            if ping_daemon():
+                print("[INFO] BTS daemon is already running.")
+                return 0
+            print(
+                f"[ERROR] The BTS daemon exited with status "
+                f"{proc.returncode}. See {LOG_PATH}.",
+                file=sys.stderr,
+            )
+            return 1
 
     print(
         f"[WARNING] Daemon process started (PID {proc.pid}) but is not "
-        "responding yet — it may still be loading the model."
+        f"responding yet. See {LOG_PATH}."
     )
     return 0
 
 
-def _request_daemon(request: dict) -> int | None:
-    """Send a request to the daemon, starting it first if necessary."""
+def _daemon_tray() -> int:
+    """Show the tray icon of the running daemon in a separate process."""
+    import subprocess
+
+    from bts.client import ping_daemon
+    from bts.daemon import LOG_PATH, spawn_tray, tray_available
+
+    if not ping_daemon():
+        print("[INFO] No BTS daemon is running.")
+        return 1
+    available, reason = tray_available()
+    if not available:
+        print(f"[ERROR] Cannot show the tray icon: {reason}.", file=sys.stderr)
+        return 1
+    with LOG_PATH.open("a", encoding="utf-8") as log_fh:
+        proc = spawn_tray(
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=log_fh,
+            start_new_session=True,
+        )
+    print(f"[INFO] Tray icon started (PID {proc.pid}).")
+    return 0
+
+
+def _request_daemon(request: dict, tray: bool = False) -> int | None:
+    """Send a request to the daemon, starting it first if necessary.
+
+    The current directory travels with the request, so that the daemon
+    resolves relative paths as this command would.
+    """
     from bts.client import try_daemon_request
     from bts.daemon import DEFAULT_INACTIVITY_TIMEOUT
 
+    request = {**request, "cwd": os.getcwd()}
     result = try_daemon_request(request)
     if result is None:
-        _daemon_start(False, DEFAULT_INACTIVITY_TIMEOUT)
+        _daemon_start(False, DEFAULT_INACTIVITY_TIMEOUT, tray)
         result = try_daemon_request(request)
     return result
 
@@ -1220,7 +1317,8 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                         "dictionary_ignore_case": (
                             args.dictionary_ignore_case
                         ),
-                    }
+                    },
+                    tray=args.daemon_tray,
                 )
                 if result is not None:
                     return result
@@ -1288,7 +1386,8 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                     "dictionary_ignore_case": (
                         args.dictionary_ignore_case
                     ),
-                }
+                },
+                tray=args.daemon_tray,
             )
             if result is not None:
                 return result
@@ -1328,7 +1427,8 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 "dictionary_disabled": dictionary_disabled,
                 "dictionary_ignore_case": args.dictionary_ignore_case,
                 "settings": asdict(current_settings()),
-            }
+            },
+            tray=args.daemon_tray,
         )
         if result is not None:
             return result
@@ -1380,6 +1480,7 @@ def main(argv: list | None = None) -> int:
             if key in _CONFIG_OPTIONS
         })
         args = parser.parse_args(_argv)
+        args.daemon_tray = defaults.get("tray", False)
         runtime = {
             key: value for key, value in defaults.items()
             if key in settings_values()
@@ -1390,6 +1491,7 @@ def main(argv: list | None = None) -> int:
                     key: parser.get_default(key) for key in _CONFIG_OPTIONS
                 }
                 config.update(asdict(current_settings()))
+                config["tray"] = args.daemon_tray
                 print(yaml.safe_dump(config, sort_keys=True), end="")
                 return 0
             return run(args, parser)

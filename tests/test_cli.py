@@ -399,7 +399,7 @@ def spy(monkeypatch):
         cli, "process_epub_book", lambda **kw: calls.update(epub=kw) or 0
     )
     # Prevent delegation to or startup of a daemon.
-    monkeypatch.setattr(cli, "_request_daemon", lambda req: None)
+    monkeypatch.setattr(cli, "_request_daemon", lambda req, **kw: None)
     return calls
 
 
@@ -465,12 +465,14 @@ def test_missing_daemon_is_started_before_request(monkeypatch):
     monkeypatch.setattr(bts.client, "try_daemon_request", request)
     monkeypatch.setattr(
         cli, "_daemon_start",
-        lambda foreground, timeout: starts.append((foreground, timeout)) or 0,
+        lambda foreground, timeout, tray=False: starts.append(
+            (foreground, timeout, tray)
+        ) or 0,
     )
 
     assert run("hola") == 0
     assert [request["action"] for request in requests] == ["play", "play"]
-    assert starts == [(False, bts.daemon.DEFAULT_INACTIVITY_TIMEOUT)]
+    assert starts == [(False, bts.daemon.DEFAULT_INACTIVITY_TIMEOUT, False)]
 
 
 def test_daemon_start_failure_falls_back_to_standalone(monkeypatch):
@@ -479,7 +481,9 @@ def test_daemon_start_failure_falls_back_to_standalone(monkeypatch):
     playback = []
     monkeypatch.setattr(bts.client, "try_daemon_request", lambda req: None)
     monkeypatch.setattr(cli, "_daemon_start", lambda *args: 0)
-    monkeypatch.setattr(cli, "prepare_synthesis", lambda *args, **kwargs: "cpu")
+    monkeypatch.setattr(
+        cli, "prepare_synthesis", lambda *args, **kwargs: "cpu"
+    )
     monkeypatch.setattr(
         cli, "synthesize_and_play",
         lambda text, **kwargs: playback.append(text),
@@ -810,3 +814,89 @@ def test_main_status_codes(monkeypatch, capsys):
 def test_main_end_to_end_listing(capsys):
     assert cli.main(["--list-languages"]) == 0
     assert "Spanish" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# Daemon working directory and tray icon
+# ---------------------------------------------------------------------------
+
+
+def test_daemon_requests_carry_the_working_directory(tmp_path, monkeypatch):
+    import bts.client
+
+    requests = []
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        bts.client, "try_daemon_request", lambda req: requests.append(req) or 0
+    )
+    assert cli.main(["--epub", "book.epub", "--output"]) == 0
+    assert requests[0]["cwd"] == str(tmp_path)
+    assert requests[0]["epub_path"] == "book.epub"
+
+
+def test_config_tray_key_is_validated_and_used_for_autostart(
+    tmp_path, monkeypatch
+):
+    import bts.client
+
+    (tmp_path / "btsrc").write_text("tray: true\n", encoding="utf-8")
+    starts = []
+    responses = iter([None, 0])
+    monkeypatch.setattr(
+        bts.client, "try_daemon_request", lambda req: next(responses)
+    )
+    monkeypatch.setattr(
+        cli, "_daemon_start",
+        lambda fg, timeout, tray=False: starts.append(tray) or 0,
+    )
+    assert cli.main(["hola"]) == 0
+    assert starts == [True]
+
+    (tmp_path / "btsrc").write_text("tray: 'yes'\n", encoding="utf-8")
+    assert cli.main(["hola"]) == 1
+
+
+def test_daemon_start_tray_flag_and_config_default(tmp_path, monkeypatch):
+    starts = []
+    monkeypatch.setattr(
+        cli, "_daemon_start",
+        lambda fg, timeout, tray=False: starts.append((fg, timeout, tray))
+        or 0,
+    )
+    assert cli._handle_daemon_command(["start", "--tray"]) == 0
+    assert cli._handle_daemon_command(["start"]) == 0
+    (tmp_path / "btsrc").write_text("tray: true\n", encoding="utf-8")
+    assert cli._handle_daemon_command(["start", "--fg"]) == 0
+    assert cli._handle_daemon_command(["start", "--no-tray"]) == 0
+    assert starts == [
+        (False, 300, True),
+        (False, 300, False),
+        (True, 300, True),
+        (False, 300, False),
+    ]
+
+
+def test_daemon_tray_requires_a_running_daemon(monkeypatch, capsys):
+    import bts.client
+
+    monkeypatch.setattr(bts.client, "ping_daemon", lambda: False)
+    assert cli._handle_daemon_command(["tray"]) == 1
+    assert "No BTS daemon is running" in capsys.readouterr().out
+
+
+def test_daemon_start_tray_on_running_daemon_shows_icon(monkeypatch):
+    import bts.client
+
+    monkeypatch.setattr(bts.client, "ping_daemon", lambda: True)
+    shown = []
+    monkeypatch.setattr(cli, "_daemon_tray", lambda: shown.append(1) or 0)
+    assert cli._daemon_start(False, 300, tray=False) == 0
+    assert shown == []
+    assert cli._daemon_start(False, 300, tray=True) == 0
+    assert shown == [1]
+
+
+def test_cfg_prints_tray_setting(tmp_path, capsys):
+    (tmp_path / "btsrc").write_text("tray: true\n", encoding="utf-8")
+    assert cli.main(["--cfg"]) == 0
+    assert "tray: true" in capsys.readouterr().out

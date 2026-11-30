@@ -144,7 +144,7 @@ def _parse_number(raw: str, sign: str) -> tuple[Decimal | int, bool]:
     try:
         value = Decimal(sign + normalised)
     except InvalidOperation:
-        raise ValueError(f"Cannot parse '{sign}{raw}' as a number")
+        raise ValueError(f"Cannot parse '{sign}{raw}' as a number") from None
 
     if value == value.to_integral_value():
         return int(value), False
